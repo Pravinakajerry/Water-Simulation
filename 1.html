@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Water Reflection Simulation</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: sans-serif; }
+        canvas { display: block; }
+        #instructions {
+            position: absolute; top: 10px; left: 10px; color: #fff; pointer-events: none;
+            background: rgba(0,0,0,0.5); padding: 15px; border-radius: 8px; font-size: 14px;
+        }
+    </style>
+    <!-- Import Three.js and add-ons via ES Modules -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "lil-gui": "https://unpkg.com/lil-gui@0.19.1/dist/lil-gui.esm.js"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="instructions">
+        <h3>Simulation Controls</h3>
+        <p>🖱️ <b>Click & Drag</b> on the water pool to make ripples.</p>
+        <p>🔄 <b>Right-Click & Drag</b> the background to rotate the camera.</p>
+        <p>💡 Use the <b>colored arrows</b> on the Light to move it around.</p>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { TransformControls } from 'three/addons/controls/TransformControls.js';
+        import GUI from 'lil-gui';
+
+        // --- SCENE SETUP ---
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x050505, 0.015);
+
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(20, 15, 25);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        // --- CONTROLS ---
+        const orbitControls = new OrbitControls(camera, renderer.domElement);
+        orbitControls.enableDamping = true;
+        orbitControls.maxPolarAngle = Math.PI / 2 - 0.05; // Don't go below ground
+
+        // --- RIPPLE SYSTEM (GPU Shader Logic) ---
+        const MAX_RIPPLES = 30;
+        const ripplesData = new Float32Array(MAX_RIPPLES * 4); // x, z, startTime, intensity
+        let currentRippleIndex = 0;
+
+        function addRipple(x, z, intensity = 1.0) {
+            const idx = currentRippleIndex * 4;
+            ripplesData[idx] = x;
+            ripplesData[idx + 1] = z;
+            ripplesData[idx + 2] = performance.now() / 1000.0; // start time
+            ripplesData[idx + 3] = intensity;
+            currentRippleIndex = (currentRippleIndex + 1) % MAX_RIPPLES;
+        }
+
+        // --- UNIFORMS (Shared between Water and Wall) ---
+        const sharedUniforms = {
+            uTime: { value: 0 },
+            uRipples: { value: ripplesData },
+            uLightPos: { value: new THREE.Vector3(0, 12, 0) },
+            uWaterColor: { value: new THREE.Color(0x0044ff) },
+            uLightColor: { value: new THREE.Color(0xffffff) },
+            uRippleSpeed: { value: 3.0 },
+            uRippleFrequency: { value: 6.0 },
+            uRippleAmplitude: { value: 0.2 },
+            uCausticIntensity: { value: 1.5 },
+            uCausticScale: { value: 0.8 }
+        };
+
+        // --- GLSL SHADER CHUNKS ---
+        const waterMathChunk = `
+            uniform float uTime;
+            uniform vec4 uRipples[${MAX_RIPPLES}];
+            uniform float uRippleSpeed;
+            uniform float uRippleFrequency;
+            uniform float uRippleAmplitude;
+
+            // Calculates the height of the water at a specific point
+            float getWaterHeight(vec2 pos) {
+                float h = 0.0;
+                for(int i = 0; i < ${MAX_RIPPLES}; i++) {
+                    float timeActive = uTime - uRipples[i].z;
+                    if(timeActive > 0.0 && timeActive < 8.0) {
+                        float dist = distance(pos, uRipples[i].xy);
+                        // Expanding wave formula
+                        float wave = sin(dist * uRippleFrequency - timeActive * uRippleSpeed);
+                        // Fade out over distance and time
+                        float attenuation = exp(-dist * 0.4) * exp(-timeActive * 0.5) * uRipples[i].w;
+                        h += wave * attenuation * uRippleAmplitude;
+                    }
+                }
+                return h;
+            }
+
+            // Calculates surface normal using finite differences (gradient)
+            vec3 getWaterNormal(vec2 pos) {
+                float eps = 0.01;
+                float h = getWaterHeight(pos);
+                float hx = getWaterHeight(pos + vec2(eps, 0.0));
+                float hz = getWaterHeight(pos + vec2(0.0, eps));
+                return normalize(vec3(hx - h, eps, hz - h)); // Y is up
+            }
+        `;
+
+        // --- WATER GEOMETRY & SHADER ---
+        // High segment count so vertex displacement looks smooth
+        const waterGeo = new THREE.PlaneGeometry(25, 25, 256, 256);
+        waterGeo.rotateX(-Math.PI / 2);
+
+        const waterMaterial = new THREE.ShaderMaterial({
+            uniforms: sharedUniforms,
+            vertexShader: `
+                ${waterMathChunk}
+                varying vec3 vWorldPos;
+                varying vec3 vNormal;
+
+                void main() {
+                    vec3 pos = position;
+                    // Move vertices up/down based on ripples
+                    pos.y += getWaterHeight(pos.xz);
+                    
+                    vec4 worldPosition = modelMatrix * vec4(pos, 1.0);
+                    vWorldPos = worldPosition.xyz;
+                    
+                    // Calculate normal dynamically
+                    vNormal = getWaterNormal(pos.xz);
+                    
+                    gl_Position = projectionMatrix * viewMatrix * worldPosition;
+                }
+            `,
+            fragmentShader: `
+                uniform vec3 uLightPos;
+                uniform vec3 uWaterColor;
+                uniform vec3 uLightColor;
+                varying vec3 vWorldPos;
+                varying vec3 vNormal;
+
+                void main() {
+                    vec3 viewDir = normalize(cameraPosition - vWorldPos);
+                    vec3 lightDir = normalize(uLightPos - vWorldPos);
+                    
+                    // Diffuse
+                    float diff = max(dot(vNormal, lightDir), 0.0);
+                    
+                    // Specular (shiny water reflection)
+                    vec3 reflectDir = reflect(-lightDir, vNormal);
+                    float spec = pow(max(dot(viewDir, reflectDir), 0.0), 64.0);
+                    
+                    // Fresnel (edges look more reflective)
+                    float fresnel = pow(1.0 - max(dot(viewNormal, viewDir), 0.0), 3.0);
+
+                    vec3 ambient = uWaterColor * 0.2;
+                    vec3 diffuseColor = uWaterColor * diff * 0.5;
+                    vec3 specularColor = uLightColor * spec * 1.5;
+
+                    gl_FragColor = vec4(ambient + diffuseColor + specularColor, 0.95);
+                }
+            `,
+            transparent: true
+        });
+
+        const waterMesh = new THREE.Mesh(waterGeo, waterMaterial);
+        scene.add(waterMesh);
+
+        // --- WALL GEOMETRY & SHADER (Caustics Faking) ---
+        const wallGeo = new THREE.PlaneGeometry(50, 30, 64, 64);
+        const wallMaterial = new THREE.ShaderMaterial({
+            uniforms: sharedUniforms,
+            vertexShader: `
+                varying vec3 vWorldPos;
+                void main() {
+                    vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+                    vWorldPos = worldPosition.xyz;
+                    gl_Position = projectionMatrix * viewMatrix * worldPosition;
+                }
+            `,
+            fragmentShader: `
+                ${waterMathChunk}
+                uniform vec3 uLightPos;
+                uniform vec3 uLightColor;
+                uniform float uCausticIntensity;
+                uniform float uCausticScale;
+                varying vec3 vWorldPos;
+
+                void main() {
+                    // 1. Calculate the vector from the light bouncing off the water to the wall.
+                    // To fake this simply, we map the wall's XZ coordinates to virtual water coordinates,
+                    // offset by the light's position. This ensures when light moves, reflection moves.
+                    
+                    vec2 virtualWaterPos = vWorldPos.xy * uCausticScale;
+                    // Apply light movement offset
+                    virtualWaterPos.x -= uLightPos.x * 0.5;
+                    virtualWaterPos.y += uLightPos.z * 0.5;
+
+                    // 2. Sample the water's curvature at this virtual position
+                    vec3 wNormal = getWaterNormal(virtualWaterPos);
+                    
+                    // 3. Faking the light rays converging (Caustics)
+                    // When the water curves up (normal points towards light), light focuses.
+                    // We extract the steepness of the normal to create bright lines.
+                    float normalDivergence = length(wNormal.xz);
+                    float caustic = smoothstep(0.05, 0.2, normalDivergence);
+                    
+                    // Sharpen the caustic lines
+                    caustic = pow(caustic, 3.0) * uCausticIntensity;
+
+                    // Light attenuation based on distance from light center on the wall
+                    float distToCenter = distance(vWorldPos.xy, vec2(uLightPos.x, uLightPos.y - 10.0));
+                    float falloff = smoothstep(25.0, 5.0, distToCenter);
+
+                    vec3 baseWallColor = vec3(0.1, 0.12, 0.15); // Dark grey wall
+                    vec3 causticColor = uLightColor * caustic * falloff;
+
+                    gl_FragColor = vec4(baseWallColor + causticColor, 1.0);
+                }
+            `
+        });
+
+        const wallMesh = new THREE.Mesh(wallGeo, wallMaterial);
+        wallMesh.position.set(0, 10, -15); // Place wall behind water
+        scene.add(wallMesh);
+
+        // --- LIGHT SOURCE REPRESENTATION ---
+        const lightGeo = new THREE.SphereGeometry(0.5, 16, 16);
+        const lightMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+        const lightMesh = new THREE.Mesh(lightGeo, lightMat);
+        lightMesh.position.copy(sharedUniforms.uLightPos.value);
+        scene.add(lightMesh);
+
+        // Add Transform Controls so user can drag the light
+        const transformControl = new TransformControls(camera, renderer.domElement);
+        transformControl.attach(lightMesh);
+        scene.add(transformControl);
+
+        // Disable orbit controls while dragging the light
+        transformControl.addEventListener('dragging-changed', function (event) {
+            orbitControls.enabled = !event.value;
+        });
+        transformControl.addEventListener('change', () => {
+            // Update the uniform whenever the user moves the light mesh
+            sharedUniforms.uLightPos.value.copy(lightMesh.position);
+        });
+
+        // --- INTERACTION (Raycasting for Ripples) ---
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        let isDragging = false;
+
+        function handleInteraction(event) {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObject(waterMesh);
+
+            if (intersects.length > 0) {
+                // Add a ripple at the intersection point on the water
+                const point = intersects[0].point;
+                // Randomize intensity slightly for natural feel
+                const force = 0.5 + Math.random() * 0.5; 
+                addRipple(point.x, point.z, force);
+            }
+        }
+
+        window.addEventListener('pointerdown', (e) => {
+            // Only interact if not clicking on the GUI or Transform arrows
+            if(e.target.tagName !== 'CANVAS') return; 
+            isDragging = true;
+            handleInteraction(e);
+        });
+        
+        window.addEventListener('pointerup', () => isDragging = false);
+        
+        window.addEventListener('pointermove', (e) => {
+            if (isDragging) handleInteraction(e);
+        });
+
+        // --- GUI SETUP (Control Parameters) ---
+        const gui = new GUI({ title: 'Simulation Parameters' });
+
+        const params = {
+            lightColor: '#ffffff',
+            waterColor: '#0044ff',
+            autoDrop: true,
+            resetLight: () => {
+                lightMesh.position.set(0, 12, 0);
+                sharedUniforms.uLightPos.value.copy(lightMesh.position);
+            }
+        };
+
+        const fWater = gui.addFolder('💧 Water Dynamics');
+        fWater.addColor(params, 'waterColor').name('Base Color').onChange(v => sharedUniforms.uWaterColor.value.set(v));
+        fWater.add(sharedUniforms.uRippleAmplitude, 'value', 0.0, 1.0).name('Wave Height');
+        fWater.add(sharedUniforms.uRippleSpeed, 'value', 0.5, 10.0).name('Wave Speed');
+        fWater.add(sharedUniforms.uRippleFrequency, 'value', 1.0, 15.0).name('Wave Density');
+        fWater.add(params, 'autoDrop').name('Auto Rain Drops');
+
+        const fWall = gui.addFolder('🧱 Wall Reflection');
+        fWall.add(sharedUniforms.uCausticIntensity, 'value', 0.0, 5.0).name('Brightness');
+        fWall.add(sharedUniforms.uCausticScale, 'value', 0.2, 2.0).name('Projection Scale');
+
+        const fLight = gui.addFolder('💡 Light Source');
+        fLight.addColor(params, 'lightColor').name('Light Tint').onChange(v => {
+            sharedUniforms.uLightColor.value.set(v);
+            lightMat.color.set(v);
+        });
+        fLight.add(lightMesh.position, 'y', 2, 25).name('Height (Y Axis)').onChange(() => sharedUniforms.uLightPos.value.copy(lightMesh.position));
+        fLight.add(params, 'resetLight').name('Reset Position');
+
+        // --- ANIMATION LOOP ---
+        const clock = new THREE.Clock();
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const elapsedTime = clock.getElapsedTime();
+            sharedUniforms.uTime.value = elapsedTime;
+
+            // Auto-generate random drops if enabled
+            if (params.autoDrop && Math.random() < 0.03) {
+                const rx = (Math.random() - 0.5) * 20;
+                const rz = (Math.random() - 0.5) * 20;
+                addRipple(rx, rz, 0.4);
+            }
+
+            orbitControls.update();
+            renderer.render(scene, camera);
+        }
+
+        // --- WINDOW RESIZE ---
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+    </script>
+</body>
+</html>
